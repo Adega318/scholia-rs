@@ -14,11 +14,13 @@ fn main() -> Result<(), ParserError> {
     match cli.command {
         Commands::Chunk(args) => {
             let document = match_parser(&args.input).parse(&args.input)?;
-            println!("chunk: {:?}", document);
+            println!("{document}");
         }
         Commands::Inspect(args) => {
             let structure = match_parser(&args.input).structure(&args.input)?;
-            println!("inspect: {:?}", structure);
+            for section in &structure {
+                println!("{section}");
+            }
         }
     }
 

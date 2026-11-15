@@ -6,3 +6,4 @@ edition = "2024"
 [dependencies]
 clap = { version = "4.6.7", features = ["derive"] }
 thiserror = "2.0.21"
+uuid = { version = "1", features = ["v4"] }
