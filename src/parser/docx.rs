@@ -5,14 +5,14 @@ use crate::models::{Document, Structure};
 use super::Parser;
 use super::error::ParserError;
 
-struct DocxParser;
+pub struct DocxParser;
 
 impl Parser for DocxParser {
-    fn parse(path: &Path) -> Result<Document, ParserError> {
+    fn parse(&self, path: &Path) -> Result<Document, ParserError> {
         todo!()
     }
 
-    fn structure(path: &Path) -> Result<Structure, ParserError> {
+    fn structure(&self, path: &Path) -> Result<Structure, ParserError> {
         todo!()
     }
 }

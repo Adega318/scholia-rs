@@ -8,11 +8,11 @@ use super::error::ParserError;
 pub struct PdfParser;
 
 impl Parser for PdfParser {
-    fn parse(path: &Path) -> Result<Document, ParserError> {
+    fn parse(&self, path: &Path) -> Result<Document, ParserError> {
         todo!()
     }
 
-    fn structure(path: &Path) -> Result<Structure, ParserError> {
+    fn structure(&self, path: &Path) -> Result<Structure, ParserError> {
         todo!()
     }
 }
