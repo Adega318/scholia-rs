@@ -5,7 +5,7 @@ use regex::Regex;
 
 use crate::models::{Code, Document, DocumentFormat, ElementContent, Image, ImageSource, Table};
 
-use super::common::ParsedBlocks;
+use super::common::{ParsedBlocks, flush_paragraph};
 use super::error::ParserError;
 use super::{Parser, document_name, read_text};
 
@@ -252,17 +252,6 @@ fn parse_text(text: &str, out: &mut ParsedBlocks) {
     let mut page = 1usize;
     let mut paragraph = String::new();
     let mut environment = Environment::None;
-
-    let flush_paragraph = |paragraph: &mut String, out: &mut ParsedBlocks, page: usize| {
-        let content = paragraph.trim();
-        if !content.is_empty() {
-            out.push(
-                ElementContent::Text(content.to_owned()),
-                Some(u32::try_from(page).unwrap_or(u32::MAX)),
-            );
-        }
-        paragraph.clear();
-    };
 
     for raw_line in text.lines() {
         let line = strip_comment(raw_line);

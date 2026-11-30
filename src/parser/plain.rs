@@ -3,9 +3,9 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::models::{Document, DocumentFormat, ElementContent};
+use crate::models::{Document, DocumentFormat};
 
-use super::common::ParsedBlocks;
+use super::common::{ParsedBlocks, flush_paragraph};
 use super::error::ParserError;
 use super::{Parser, document_name, read_text};
 
@@ -93,23 +93,12 @@ fn parse_text(text: &str, out: &mut ParsedBlocks) {
         let lines: Vec<&str> = page_text.lines().collect();
         let mut paragraph = String::new();
 
-        let flush = |paragraph: &mut String, out: &mut ParsedBlocks| {
-            let content = paragraph.trim();
-            if !content.is_empty() {
-                out.push(
-                    ElementContent::Text(content.to_owned()),
-                    Some(u32::try_from(page).unwrap_or(u32::MAX)),
-                );
-            }
-            paragraph.clear();
-        };
-
         let mut line_index = 0;
         while line_index < lines.len() {
             let line = lines[line_index];
 
             if let Some((title, level)) = detect_heading(line) {
-                flush(&mut paragraph, out);
+                flush_paragraph(&mut paragraph, out, page);
                 out.push_heading(title, level, page);
                 line_index += 1;
                 continue;
@@ -119,14 +108,14 @@ fn parse_text(text: &str, out: &mut ParsedBlocks) {
                 && line_index + 1 < lines.len()
                 && let Some(level) = underline_level(lines[line_index + 1])
             {
-                flush(&mut paragraph, out);
+                flush_paragraph(&mut paragraph, out, page);
                 out.push_heading(line.trim(), level, page);
                 line_index += 2;
                 continue;
             }
 
             if line.trim().is_empty() {
-                flush(&mut paragraph, out);
+                flush_paragraph(&mut paragraph, out, page);
             } else {
                 if !paragraph.is_empty() {
                     paragraph.push('\n');
@@ -135,7 +124,7 @@ fn parse_text(text: &str, out: &mut ParsedBlocks) {
             }
             line_index += 1;
         }
-        flush(&mut paragraph, out);
+        flush_paragraph(&mut paragraph, out, page);
     }
 }
 
@@ -153,7 +142,7 @@ impl Parser for PlainParser {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::SectionContent;
+    use crate::models::{ElementContent, SectionContent};
     use crate::parser::common::test_support::{remove, temp_file};
     use crate::parser::match_parser;
 

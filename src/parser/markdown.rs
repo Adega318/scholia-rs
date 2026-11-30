@@ -4,7 +4,7 @@ use pulldown_cmark::{CodeBlockKind, Event, Options, Parser as MarkdownEvents, Ta
 
 use crate::models::{Code, Document, DocumentFormat, ElementContent, Image, ImageSource, Table};
 
-use super::common::ParsedBlocks;
+use super::common::{ParsedBlocks, flush_paragraph};
 use super::error::ParserError;
 use super::{Parser, document_name, read_text};
 
@@ -44,17 +44,6 @@ fn parse_text(text: &str, out: &mut ParsedBlocks) {
     let mut code: Option<(Option<String>, String)> = None;
     let mut table: Option<TableState> = None;
     let mut image: Option<(String, String)> = None;
-
-    let flush_paragraph = |paragraph: &mut String, out: &mut ParsedBlocks, page: usize| {
-        let content = paragraph.trim();
-        if !content.is_empty() {
-            out.push(
-                ElementContent::Text(content.to_owned()),
-                Some(u32::try_from(page).unwrap_or(u32::MAX)),
-            );
-        }
-        paragraph.clear();
-    };
 
     for event in events {
         if heading.is_some() {

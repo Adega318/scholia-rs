@@ -11,13 +11,15 @@ mod parser;
 fn main() -> Result<(), ParserError> {
     let cli = Cli::parse();
 
+    let input = match &cli.command {
+        Commands::Chunk(args) => &args.input,
+        Commands::Inspect(args) => &args.input,
+    };
+    let document = match_parser(input).parse(input)?;
+
     match cli.command {
-        Commands::Chunk(args) => {
-            let document = match_parser(&args.input).parse(&args.input)?;
-            println!("{document}");
-        }
-        Commands::Inspect(args) => {
-            let document = match_parser(&args.input).parse(&args.input)?;
+        Commands::Chunk(_) => println!("{document}"),
+        Commands::Inspect(_) => {
             for section in &document.structure {
                 println!("{section}");
             }

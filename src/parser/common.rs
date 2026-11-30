@@ -5,6 +5,18 @@ use crate::models::{
     SectionContent, Structure,
 };
 
+/// Flush accumulated paragraph text as a single text element.
+pub(crate) fn flush_paragraph(paragraph: &mut String, out: &mut ParsedBlocks, page: usize) {
+    let content = paragraph.trim();
+    if !content.is_empty() {
+        out.push(
+            ElementContent::Text(content.to_owned()),
+            Some(u32::try_from(page).unwrap_or(u32::MAX)),
+        );
+    }
+    paragraph.clear();
+}
+
 /// A parsed block is either a heading discovered through a format-specific index
 /// (heading level, outline entry, numbered index, ...) or a content element.
 pub(crate) enum Block {
