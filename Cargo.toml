@@ -5,5 +5,11 @@ edition = "2024"
 
 [dependencies]
 clap = { version = "4.6.7", features = ["derive"] }
+flate2 = "1.1"
+indexmap = "2.14"
+lopdf = "0.47"
+pulldown-cmark = "0.13"
+quick-xml = "0.42"
+regex = "1.12"
 thiserror = "2.0.21"
 uuid = { version = "1", features = ["v4"] }

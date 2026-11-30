@@ -17,9 +17,9 @@ fn main() -> Result<(), ParserError> {
             println!("{document}");
         }
         Commands::Inspect(args) => {
-            let structure = match_parser(&args.input).structure(&args.input)?;
-            for section in &structure {
-                println!("{section}");
+            let document = match_parser(&args.input).parse(&args.input)?;
+            for section in &document.structure {
+                println!("{}", document.display_section(section));
             }
         }
     }
