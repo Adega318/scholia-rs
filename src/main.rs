@@ -19,7 +19,7 @@ fn main() -> Result<(), ParserError> {
         Commands::Inspect(args) => {
             let document = match_parser(&args.input).parse(&args.input)?;
             for section in &document.structure {
-                println!("{}", document.display_section(section));
+                println!("{section}");
             }
         }
     }

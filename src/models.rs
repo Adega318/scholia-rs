@@ -50,28 +50,6 @@ impl std::fmt::Display for Document {
     }
 }
 
-impl Document {
-    /// Pretty-print one section with this document's elements resolved, so
-    /// element references show their content instead of opaque ids.
-    pub fn display_section<'a>(&'a self, section: &'a Section) -> SectionDisplay<'a> {
-        SectionDisplay {
-            section,
-            elements: &self.elements,
-        }
-    }
-}
-
-pub struct SectionDisplay<'a> {
-    section: &'a Section,
-    elements: &'a HashMap<Id, Element>,
-}
-
-impl std::fmt::Display for SectionDisplay<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.section.fmt_indented(f, 0, self.elements)
-    }
-}
-
 pub type Structure = Vec<Section>;
 
 #[derive(Debug)]
@@ -82,7 +60,27 @@ pub struct Section {
     pub content: Vec<SectionContent>,
 }
 
+impl std::fmt::Display for Section {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.fmt_outline(f, 0)
+    }
+}
+
 impl Section {
+    /// Print the section outline without resolving element content.
+    fn fmt_outline(&self, f: &mut std::fmt::Formatter<'_>, depth: usize) -> std::fmt::Result {
+        let indent = "  ".repeat(depth);
+        writeln!(f, "{indent}{}", self.title)?;
+        writeln!(f, "{indent}  pages {}-{}", self.start_page, self.end_page)?;
+        for content in &self.content {
+            match content {
+                SectionContent::Element(_) => writeln!(f, "{indent}  - element")?,
+                SectionContent::Section(section) => section.fmt_outline(f, depth + 1)?,
+            }
+        }
+        Ok(())
+    }
+
     fn fmt_indented(
         &self,
         f: &mut std::fmt::Formatter<'_>,
@@ -263,58 +261,28 @@ mod tests {
     }
 
     #[test]
-    fn section_display_shows_code_table_and_nested_sections() {
-        let code_id = Id::new();
-        let table_id = Id::new();
-        let mut elements = HashMap::new();
-        elements.insert(
-            code_id,
-            element(
-                ElementContent::Code(Code {
-                    language: Some("rust".into()),
-                    source: "let x = 1;".into(),
-                }),
-                0,
-            ),
-        );
-        elements.insert(
-            table_id,
-            element(
-                ElementContent::Table(Table {
-                    headers: vec!["A".into(), "B".into()],
-                    rows: vec![vec!["1".into(), "2".into()]],
-                }),
-                1,
-            ),
-        );
-
+    fn section_display_shows_only_element_existence() {
         let section = Section {
             title: "Parent".into(),
             start_page: 1,
-            end_page: 1,
+            end_page: 2,
             content: vec![
-                SectionContent::Element(code_id),
+                SectionContent::Element(Id::new()),
                 SectionContent::Section(Section {
                     title: "Child".into(),
-                    start_page: 1,
-                    end_page: 1,
-                    content: vec![SectionContent::Element(table_id)],
+                    start_page: 2,
+                    end_page: 2,
+                    content: vec![SectionContent::Element(Id::new())],
                 }),
             ],
         };
 
-        let printed = format!(
-            "{}",
-            SectionDisplay {
-                section: &section,
-                elements: &elements,
-            }
-        );
-        assert!(printed.contains("- [0] code (rust):"));
-        assert!(printed.contains("  let x = 1;"));
+        let printed = format!("{section}");
+        assert!(printed.contains("Parent"));
+        assert!(printed.contains("pages 1-2"));
         assert!(printed.contains("Child"));
-        assert!(printed.contains("- [1] table:"));
-        assert!(printed.contains("A | B"));
-        assert!(printed.contains("1 | 2"));
+        assert_eq!(printed.matches("- element").count(), 2);
+        assert!(!printed.contains("[0]"));
+        assert!(!printed.contains("table:"));
     }
 }
