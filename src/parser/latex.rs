@@ -1,13 +1,12 @@
-use std::path::Path;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
 use crate::models::{Code, Document, DocumentFormat, ElementContent, Image, ImageSource, Table};
 
-use super::common::{ParsedBlocks, flush_paragraph};
+use super::Parser;
+use super::common::{ParsedBlocks, flush_paragraph, read_text};
 use super::error::ParserError;
-use super::{Parser, document_name, read_text};
 
 static PAGE_COMMAND: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\\(?:newpage|clearpage|cleardoublepage)\b").unwrap());
@@ -23,13 +22,11 @@ static FORMATTING: LazyLock<Regex> = LazyLock::new(|| {
 });
 static IGNORED_COMMAND: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\\(?:label|cite|ref|eqref|footnote|index)\{[^{}]*\}").unwrap());
-static ROW_SEPARATOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\\\").unwrap());
 
 /// Strip LaTeX comment text, leaving escaped percent signs intact.
 fn strip_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
     let mut escaped = false;
-    for (index, &byte) in bytes.iter().enumerate() {
+    for (index, byte) in line.bytes().enumerate() {
         if escaped {
             escaped = false;
         } else if byte == b'\\' {
@@ -41,8 +38,10 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
-fn extract_braced(text: &str) -> Option<(String, usize)> {
-    if !text.starts_with('{') {
+/// If `text` starts with `open`, return the group's inner text and the rest
+/// after the matching `close`, honouring nesting and backslash escapes.
+fn split_group(text: &str, open: char, close: char) -> Option<(&str, &str)> {
+    if !text.starts_with(open) {
         return None;
     }
     let mut depth = 0usize;
@@ -50,54 +49,24 @@ fn extract_braced(text: &str) -> Option<(String, usize)> {
     for (offset, character) in text.char_indices() {
         if escaped {
             escaped = false;
-            continue;
-        }
-        if character == '\\' {
+        } else if character == '\\' {
             escaped = true;
-            continue;
-        }
-        match character {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((text[1..offset].to_owned(), offset + 1));
-                }
+        } else if character == open {
+            depth += 1;
+        } else if character == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some((&text[1..offset], &text[offset + 1..]));
             }
-            _ => {}
         }
     }
     None
 }
 
+/// Skip a leading `[...]` option group, if any.
 fn skip_optional(text: &str) -> &str {
     let text = text.trim_start();
-    if !text.starts_with('[') {
-        return text;
-    }
-    let mut depth = 0usize;
-    let mut escaped = false;
-    for (offset, character) in text.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if character == '\\' {
-            escaped = true;
-            continue;
-        }
-        match character {
-            '[' => depth += 1,
-            ']' => {
-                depth -= 1;
-                if depth == 0 {
-                    return &text[offset + 1..];
-                }
-            }
-            _ => {}
-        }
-    }
-    text
+    split_group(text, '[', ']').map_or(text, |(_, rest)| rest)
 }
 
 fn plain_text(text: &str) -> String {
@@ -121,14 +90,13 @@ fn plain_text(text: &str) -> String {
 }
 
 /// Read the sectioning command at `text` (which starts with a backslash) and
-/// turn its index-like command name into a nesting level.
+/// turn its command name into a nesting level.
 fn section_at(text: &str) -> Option<(String, usize)> {
     let command = text.strip_prefix('\\')?;
     let end = command
         .find(|character: char| !character.is_ascii_alphabetic())
         .unwrap_or(command.len());
-    let name = &command[..end];
-    let level = match name {
+    let level = match &command[..end] {
         "part" => 1,
         "chapter" => 2,
         "section" => 3,
@@ -139,199 +107,184 @@ fn section_at(text: &str) -> Option<(String, usize)> {
         _ => return None,
     };
     let after_name = command[end..].strip_prefix('*').unwrap_or(&command[end..]);
-    let after_options = skip_optional(after_name);
-    let (title, _) = extract_braced(after_options)?;
-    Some((plain_text(&title), level))
+    let (title, _) = split_group(skip_optional(after_name), '{', '}')?;
+    Some((plain_text(title), level))
 }
 
 /// Find the first sectioning command on a line.
 fn section_command(line: &str) -> Option<(String, usize)> {
-    let mut offset = 0;
-    while let Some(position) = line[offset..].find('\\') {
-        let start = offset + position;
-        if let Some(result) = section_at(&line[start..]) {
-            return Some(result);
-        }
-        offset = start + 1;
-    }
-    None
+    line.match_indices('\\')
+        .find_map(|(start, _)| section_at(&line[start..]))
 }
 
-enum Environment {
-    None,
-    Verbatim {
-        marker: String,
-        language: Option<String>,
-        content: String,
-    },
-    Figure(String),
-    Tabular(String),
-    Math {
-        end: String,
-        content: String,
-    },
+enum EnvironmentKind {
+    Verbatim { language: Option<String> },
+    Figure,
+    Tabular,
+    Math,
+}
+
+/// A multi-line block whose lines are collected until `end` appears.
+struct Environment {
+    kind: EnvironmentKind,
+    end: String,
+    content: String,
 }
 
 impl Environment {
-    fn is_finished(&self, line: &str) -> bool {
-        match self {
-            Self::None => false,
-            Self::Verbatim { marker, .. } => line.contains(&format!("\\end{{{marker}}}")),
-            Self::Figure(_) => line.contains("\\end{figure"),
-            Self::Tabular(_) => {
-                line.contains("\\end{tabular")
-                    || line.contains("\\end{array")
-                    || line.contains("\\end{longtable")
+    /// Recognise an environment from `\begin{name}<args>`. Returns it together
+    /// with the text after the opening that already belongs to its body.
+    fn begin<'a>(name: &str, args: &'a str) -> Option<(Self, &'a str)> {
+        let (kind, body) = match name {
+            "verbatim" | "lstlisting" | "minted" => {
+                let args = args.trim_start();
+                // `lstlisting[language=X]` or `minted{python}`.
+                let (language, body) = split_group(args, '[', ']')
+                    .or_else(|| split_group(args, '{', '}'))
+                    .map_or((None, args), |(language, rest)| {
+                        (Some(language.trim().to_owned()), rest)
+                    });
+                (EnvironmentKind::Verbatim { language }, body)
             }
-            Self::Math { end, .. } => line.contains(end),
+            _ if name.starts_with("figure") => (EnvironmentKind::Figure, args),
+            "tabular" | "tabularx" | "array" | "longtable" => {
+                // Skip the position option and the column specification.
+                let args = skip_optional(args).trim_start();
+                let body = split_group(args, '{', '}').map_or(args, |(_, rest)| rest);
+                (EnvironmentKind::Tabular, body)
+            }
+            "equation" | "equation*" | "align" | "align*" | "gather" | "gather*"
+            | "displaymath" => (EnvironmentKind::Math, args),
+            _ => return None,
+        };
+        Some((Self::new(kind, format!("\\end{{{name}}}")), body))
+    }
+
+    fn new(kind: EnvironmentKind, end: impl Into<String>) -> Self {
+        Self {
+            kind,
+            end: end.into(),
+            content: String::new(),
+        }
+    }
+
+    /// Add a line to the body. Returns `true` when the line closes the
+    /// environment; text before the end marker is kept.
+    fn feed(&mut self, line: &str) -> bool {
+        match line.find(&self.end) {
+            Some(end) => {
+                self.content.push_str(&line[..end]);
+                true
+            }
+            None => {
+                self.content.push_str(line);
+                self.content.push('\n');
+                false
+            }
         }
     }
 
     fn finish(self, out: &mut ParsedBlocks, page: usize) {
-        let element_page = Some(u32::try_from(page).unwrap_or(u32::MAX));
-        match self {
-            Self::None => {}
-            Self::Verbatim {
-                content, language, ..
-            } => {
-                out.push(
-                    ElementContent::Code(Code {
-                        language,
-                        source: content,
-                    }),
-                    element_page,
-                );
-            }
-            Self::Figure(content) => {
-                let description = CAPTION
+        let content = self.content;
+        let element = match self.kind {
+            EnvironmentKind::Verbatim { language } => ElementContent::Code(Code {
+                language,
+                source: content,
+            }),
+            EnvironmentKind::Figure => ElementContent::Image(Image {
+                description: CAPTION
                     .captures(&content)
-                    .map(|captures| plain_text(&captures["title"]));
-                let path = GRAPHICS
-                    .captures(&content)
-                    .map(|captures| captures["path"].trim().to_owned())
-                    .unwrap_or_default();
-                out.push(
-                    ElementContent::Image(Image {
-                        description,
-                        source: ImageSource::External(path),
-                    }),
-                    element_page,
-                );
-            }
-            Self::Tabular(content) => {
-                let mut headers = Vec::new();
-                let mut rows = Vec::new();
-                for row in ROW_SEPARATOR.split(&content) {
-                    let cells: Vec<String> = row
-                        .split('&')
-                        .map(|cell| plain_text(&cell.replace("\\hline", "")))
-                        .filter(|cell| !cell.is_empty())
-                        .collect();
-                    if cells.is_empty() {
-                        continue;
-                    }
-                    if headers.is_empty() {
-                        headers = cells;
-                    } else {
-                        rows.push(cells);
-                    }
-                }
-                out.push(ElementContent::Table(Table { headers, rows }), element_page);
-            }
-            Self::Math { content, .. } => {
-                out.push(
-                    ElementContent::Equation(content.trim().to_owned()),
-                    element_page,
-                );
-            }
+                    .map(|captures| plain_text(&captures["title"])),
+                source: ImageSource::External(
+                    GRAPHICS
+                        .captures(&content)
+                        .map(|captures| captures["path"].trim().to_owned())
+                        .unwrap_or_default(),
+                ),
+            }),
+            EnvironmentKind::Tabular => ElementContent::Table(parse_tabular(&content)),
+            EnvironmentKind::Math => ElementContent::Equation(content.trim().to_owned()),
+        };
+        out.push(element, page);
+    }
+}
+
+fn parse_tabular(content: &str) -> Table {
+    let mut headers = Vec::new();
+    let mut rows = Vec::new();
+    for row in content.split("\\\\") {
+        let cells: Vec<String> = row
+            .split('&')
+            .map(|cell| plain_text(&cell.replace("\\hline", "")))
+            .filter(|cell| !cell.is_empty())
+            .collect();
+        if cells.is_empty() {
+            continue;
+        }
+        if headers.is_empty() {
+            headers = cells;
+        } else {
+            rows.push(cells);
         }
     }
+    Table { headers, rows }
+}
+
+fn is_ignored_line(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || trimmed.starts_with("\\documentclass")
+        || trimmed.starts_with("\\usepackage")
+        || trimmed.starts_with("\\begin{document}")
+        || trimmed.starts_with("\\end{")
+        || trimmed.starts_with("\\tableofcontents")
 }
 
 fn parse_text(text: &str, out: &mut ParsedBlocks) {
     let mut page = 1usize;
     let mut paragraph = String::new();
-    let mut environment = Environment::None;
+    let mut environment: Option<Environment> = None;
 
     for raw_line in text.lines() {
         let line = strip_comment(raw_line);
-        let trimmed = line.trim();
 
-        if let Environment::None = &environment {
-            if trimmed.is_empty()
-                || trimmed.starts_with("\\documentclass")
-                || trimmed.starts_with("\\usepackage")
-                || trimmed.starts_with("\\begin{document}")
-                || trimmed.starts_with("\\end{")
-                || trimmed.starts_with("\\tableofcontents")
+        if let Some(active) = environment.as_mut() {
+            if active.feed(line)
+                && let Some(finished) = environment.take()
             {
-                continue;
+                finished.finish(out, page);
             }
+            continue;
+        }
 
-            if PAGE_COMMAND.is_match(line) {
-                flush_paragraph(&mut paragraph, out, page);
-                page += 1;
-                out.note_page(page);
-                continue;
+        let trimmed = line.trim();
+        if is_ignored_line(trimmed) {
+            continue;
+        }
+
+        if PAGE_COMMAND.is_match(line) {
+            flush_paragraph(&mut paragraph, out, page);
+            page += 1;
+            continue;
+        }
+
+        if let Some((title, level)) = section_command(line) {
+            flush_paragraph(&mut paragraph, out, page);
+            out.push_heading(title, level, page);
+            continue;
+        }
+
+        let opened = if let Some(captures) = BEGIN_ENV.captures(line) {
+            // Unknown environments (itemize, center, ...) only break the paragraph.
+            flush_paragraph(&mut paragraph, out, page);
+            match Environment::begin(&captures["name"], captures.name("args").unwrap().as_str()) {
+                Some(opened) => opened,
+                None => continue,
             }
-
-            if let Some((title, level)) = section_command(line) {
-                flush_paragraph(&mut paragraph, out, page);
-                out.push_heading(title, level, page);
-                continue;
-            }
-
-            if let Some(captures) = BEGIN_ENV.captures(line) {
-                let name = &captures["name"];
-                let args = &captures["args"];
-                flush_paragraph(&mut paragraph, out, page);
-                environment = if matches!(name, "verbatim" | "lstlisting" | "minted") {
-                    let language = args
-                        .trim()
-                        .strip_prefix('[')
-                        .and_then(|args| args.strip_suffix(']'))
-                        .map(str::to_owned);
-                    Environment::Verbatim {
-                        marker: name.to_owned(),
-                        language,
-                        content: String::new(),
-                    }
-                } else if name.starts_with("figure") {
-                    Environment::Figure(String::new())
-                } else if matches!(name, "tabular" | "tabularx" | "array" | "longtable") {
-                    Environment::Tabular(String::new())
-                } else if matches!(
-                    name,
-                    "equation" | "equations" | "align" | "gather" | "displaymath"
-                ) {
-                    Environment::Math {
-                        end: format!("\\end{{{name}}}"),
-                        content: String::new(),
-                    }
-                } else {
-                    Environment::None
-                };
-                continue;
-            }
-
-            if trimmed.starts_with("\\[") {
-                flush_paragraph(&mut paragraph, out, page);
-                environment = Environment::Math {
-                    end: "\\]".to_owned(),
-                    content: trimmed.trim_start_matches("\\[").to_owned(),
-                };
-                continue;
-            }
-
-            if trimmed.starts_with("$$") {
-                flush_paragraph(&mut paragraph, out, page);
-                environment = Environment::Math {
-                    end: "$$".to_owned(),
-                    content: trimmed.trim_start_matches("$$").to_owned(),
-                };
-                continue;
-            }
-
+        } else if let Some(rest) = trimmed.strip_prefix("\\[") {
+            (Environment::new(EnvironmentKind::Math, "\\]"), rest)
+        } else if let Some(rest) = trimmed.strip_prefix("$$") {
+            (Environment::new(EnvironmentKind::Math, "$$"), rest)
+        } else {
             let text = plain_text(trimmed.strip_prefix("\\item").unwrap_or(trimmed));
             if !text.is_empty() {
                 if !paragraph.is_empty() {
@@ -340,37 +293,31 @@ fn parse_text(text: &str, out: &mut ParsedBlocks) {
                 paragraph.push_str(&text);
             }
             continue;
-        }
+        };
 
-        if environment.is_finished(line) {
-            let finished = std::mem::replace(&mut environment, Environment::None);
-            finished.finish(out, page);
+        flush_paragraph(&mut paragraph, out, page);
+        let (mut opened, rest) = opened;
+        // The environment may close on the line that opened it.
+        if !rest.trim().is_empty() && opened.feed(rest) {
+            opened.finish(out, page);
         } else {
-            match &mut environment {
-                Environment::Verbatim { content, .. }
-                | Environment::Figure(content)
-                | Environment::Tabular(content)
-                | Environment::Math { content, .. } => {
-                    content.push_str(line);
-                    content.push('\n');
-                }
-                Environment::None => {}
-            }
+            environment = Some(opened);
         }
     }
 
     flush_paragraph(&mut paragraph, out, page);
-    environment.finish(out, page);
+    if let Some(unclosed) = environment {
+        unclosed.finish(out, page);
+    }
 }
 
 pub struct LatexParser;
 
 impl Parser for LatexParser {
-    fn parse(&self, path: &Path) -> Result<Document, ParserError> {
-        let text = read_text(path)?;
-        let mut blocks = ParsedBlocks::new();
-        parse_text(&text, &mut blocks);
-        Ok(blocks.into_document(document_name(path), DocumentFormat::Latex))
+    fn parse(&self, name: String, data: &[u8]) -> Result<Document, ParserError> {
+        let mut blocks = ParsedBlocks::default();
+        parse_text(read_text(data)?, &mut blocks);
+        Ok(blocks.into_document(name, DocumentFormat::Latex))
     }
 }
 
@@ -378,16 +325,25 @@ impl Parser for LatexParser {
 mod tests {
     use super::*;
     use crate::models::SectionContent;
-    use crate::parser::common::test_support::{remove, temp_file};
+
+    fn parse(text: &str) -> Document {
+        LatexParser.parse("test".into(), text.as_bytes()).unwrap()
+    }
+
+    fn contents(document: &Document) -> Vec<&ElementContent> {
+        let mut elements: Vec<_> = document.elements.values().collect();
+        elements.sort_by_key(|element| element.metadata.index);
+        elements
+            .into_iter()
+            .map(|element| &element.content)
+            .collect()
+    }
 
     #[test]
     fn builds_sections_from_sectioning_commands() {
-        let path = temp_file(
-            "outline.tex",
+        let document = parse(
             "\\documentclass{article}\n\\begin{document}\n\\section{Introduction}\nSome text.\n\\subsection{Method}\nMore text.\n\\newpage\n\\section{Results}\nFinal text.\n\\end{document}\n",
         );
-        let document = LatexParser.parse(&path).unwrap();
-        remove(&path);
 
         assert_eq!(document.structure.len(), 2);
         assert_eq!(document.structure[0].title, "Introduction");
@@ -401,28 +357,47 @@ mod tests {
     }
 
     #[test]
-    fn extracts_verbatim_code_and_captions() {
-        let path = temp_file(
-            "blocks.tex",
-            "\\section{Data}\n\\begin{verbatim}\nlet x = 1;\n\\end{verbatim}\n\\begin{figure}\n\\includegraphics{plot.png}\n\\caption{A plot}\n\\end{figure}\n",
+    fn extracts_verbatim_code_figures_and_tables() {
+        let document = parse(
+            "\\section{Data}\n\\begin{minted}{python}\nx = 1\n\\end{minted}\n\\begin{figure}[h]\n\\includegraphics{plot.png}\n\\caption{A plot}\n\\end{figure}\n\\begin{tabular}{l|r}\nName & Value \\\\ \\hline\na & 1 \\\\\n\\end{tabular}\n",
         );
-        let document = LatexParser.parse(&path).unwrap();
-        remove(&path);
 
-        let contents: Vec<_> = document
-            .elements
-            .values()
-            .map(|element| &element.content)
+        let contents = contents(&document);
+        assert!(matches!(
+            contents[0],
+            ElementContent::Code(Code { language: Some(language), source })
+                if language == "python" && source == "x = 1\n"
+        ));
+        assert!(matches!(
+            contents[1],
+            ElementContent::Image(Image { description: Some(caption), source: ImageSource::External(path) })
+                if caption == "A plot" && path == "plot.png"
+        ));
+        let ElementContent::Table(table) = contents[2] else {
+            panic!("expected a table, got {:?}", contents[2]);
+        };
+        assert_eq!(table.headers, vec!["Name", "Value"]);
+        assert_eq!(table.rows, vec![vec!["a", "1"]]);
+    }
+
+    #[test]
+    fn single_line_math_does_not_swallow_following_text() {
+        let document = parse(
+            "\\section{Maths}\n$$ a + b $$\n\\[ c \\]\n\\begin{equation} d \\end{equation}\nAfter the maths.\n",
+        );
+
+        let contents = contents(&document);
+        let equations: Vec<_> = contents
+            .iter()
+            .filter_map(|content| match content {
+                ElementContent::Equation(equation) => Some(equation.as_str()),
+                _ => None,
+            })
             .collect();
-        assert!(
-            contents
-                .iter()
-                .any(|content| matches!(content, ElementContent::Code(_)))
-        );
-        assert!(
-            contents
-                .iter()
-                .any(|content| matches!(content, ElementContent::Image(_)))
-        );
+        assert_eq!(equations, vec!["a + b", "c", "d"]);
+        assert!(matches!(
+            contents.last(),
+            Some(ElementContent::Text(text)) if text == "After the maths."
+        ));
     }
 }

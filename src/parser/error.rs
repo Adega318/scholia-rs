@@ -6,7 +6,7 @@ pub enum ParserError {
     Io(#[from] std::io::Error),
 
     #[error("invalid UTF-8 in document: {0}")]
-    Utf8(#[from] std::string::FromUtf8Error),
+    Utf8(#[from] std::str::Utf8Error),
 
     #[error("invalid {format} document: {message}")]
     Format {

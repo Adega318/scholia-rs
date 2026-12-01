@@ -1,13 +1,12 @@
-use std::path::Path;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
 use crate::models::{Document, DocumentFormat};
 
-use super::common::{ParsedBlocks, flush_paragraph};
+use super::Parser;
+use super::common::{ParsedBlocks, flush_paragraph, read_text};
 use super::error::ParserError;
-use super::{Parser, document_name, read_text};
 
 static NUMBERED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*(?P<index>\d+(?:\.\d+)*)(?:\s*[.)])?[ \t]+(?P<title>\S.*)$").unwrap()
@@ -86,81 +85,81 @@ fn underline_level(line: &str) -> Option<usize> {
     }
 }
 
-fn parse_text(text: &str, out: &mut ParsedBlocks) {
-    for (page_index, page_text) in text.split('\x0C').enumerate() {
-        let page = page_index + 1;
-        out.note_page(page);
-        let lines: Vec<&str> = page_text.lines().collect();
-        let mut paragraph = String::new();
+/// Parse one page of text, detecting headings from index markers (`1.2 Title`)
+/// and setext-style underlines (`Title` followed by `=====`).
+pub(crate) fn parse_page(page_text: &str, page: usize, out: &mut ParsedBlocks) {
+    let lines: Vec<&str> = page_text.lines().collect();
+    let mut paragraph = String::new();
 
-        let mut line_index = 0;
-        while line_index < lines.len() {
-            let line = lines[line_index];
+    let mut line_index = 0;
+    while line_index < lines.len() {
+        let line = lines[line_index];
 
-            if let Some((title, level)) = detect_heading(line) {
-                flush_paragraph(&mut paragraph, out, page);
-                out.push_heading(title, level, page);
-                line_index += 1;
-                continue;
-            }
-
-            if !line.trim().is_empty()
-                && line_index + 1 < lines.len()
-                && let Some(level) = underline_level(lines[line_index + 1])
-            {
-                flush_paragraph(&mut paragraph, out, page);
-                out.push_heading(line.trim(), level, page);
-                line_index += 2;
-                continue;
-            }
-
-            if line.trim().is_empty() {
-                flush_paragraph(&mut paragraph, out, page);
-            } else {
-                if !paragraph.is_empty() {
-                    paragraph.push('\n');
-                }
-                paragraph.push_str(line);
-            }
+        if let Some((title, level)) = detect_heading(line) {
+            flush_paragraph(&mut paragraph, out, page);
+            out.push_heading(title, level, page);
             line_index += 1;
+            continue;
         }
-        flush_paragraph(&mut paragraph, out, page);
+
+        if !line.trim().is_empty()
+            && let Some(level) = lines
+                .get(line_index + 1)
+                .and_then(|next| underline_level(next))
+        {
+            flush_paragraph(&mut paragraph, out, page);
+            out.push_heading(line.trim(), level, page);
+            line_index += 2;
+            continue;
+        }
+
+        if line.trim().is_empty() {
+            flush_paragraph(&mut paragraph, out, page);
+        } else {
+            if !paragraph.is_empty() {
+                paragraph.push('\n');
+            }
+            paragraph.push_str(line);
+        }
+        line_index += 1;
     }
+    flush_paragraph(&mut paragraph, out, page);
 }
 
 pub struct PlainParser;
 
 impl Parser for PlainParser {
-    fn parse(&self, path: &Path) -> Result<Document, ParserError> {
-        let text = read_text(path)?;
-        let mut blocks = ParsedBlocks::new();
-        parse_text(&text, &mut blocks);
-        Ok(blocks.into_document(document_name(path), DocumentFormat::Plain))
+    fn parse(&self, name: String, data: &[u8]) -> Result<Document, ParserError> {
+        let mut blocks = ParsedBlocks::default();
+        // Form feeds separate pages.
+        for (index, page_text) in read_text(data)?.split('\x0C').enumerate() {
+            parse_page(page_text, index + 1, &mut blocks);
+        }
+        Ok(blocks.into_document(name, DocumentFormat::Plain))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{ElementContent, SectionContent};
-    use crate::parser::common::test_support::{remove, temp_file};
-    use crate::parser::match_parser;
+    use crate::models::{ElementContent, Id, SectionContent};
+
+    fn parse(name: &str, text: &str) -> Document {
+        PlainParser.parse(name.into(), text.as_bytes()).unwrap()
+    }
 
     #[test]
     fn builds_nested_sections_from_index_markers() {
-        let path = temp_file(
-            "outline.txt",
+        let document = parse(
+            "outline",
             "Preamble text.\n\n1. First section\nSome text.\n\n1.1 Nested section\nNested text.\n\n2. Second section\nMore text.\n",
         );
-        let document = PlainParser.parse(&path).unwrap();
-        remove(&path);
 
         assert_eq!(document.structure.len(), 3);
-        assert!(document.structure[0].title.contains("outline"));
+        assert_eq!(document.structure[0].title, "outline");
         assert_eq!(document.structure[1].title, "First section");
         assert_eq!(document.elements.len(), 4);
-        let crate::models::SectionContent::Section(nested) = &document.structure[1].content[1]
-        else {
+        let SectionContent::Section(nested) = &document.structure[1].content[1] else {
             panic!("expected nested section");
         };
         assert_eq!(nested.title, "Nested section");
@@ -169,18 +168,16 @@ mod tests {
 
     #[test]
     fn merges_text_paragraphs_into_one_element_per_section() {
-        let path = temp_file(
-            "merged.txt",
+        let document = parse(
+            "merged",
             "first line\nsecond line\n\nthird line\n\n1. Section\nfourth line\n\nfifth line\n",
         );
-        let document = PlainParser.parse(&path).unwrap();
-        remove(&path);
 
         assert_eq!(document.elements.len(), 2);
-        assert!(document.structure[0].title.contains("merged"));
+        assert_eq!(document.structure[0].title, "merged");
         assert_eq!(document.structure[0].content.len(), 1);
 
-        let text_of = |id: &crate::models::Id| match &document.elements[id].content {
+        let text_of = |id: &Id| match &document.elements[id].content {
             ElementContent::Text(text) => text.as_str(),
             other => panic!("expected text element, got {other:?}"),
         };
@@ -214,10 +211,18 @@ mod tests {
     }
 
     #[test]
+    fn detects_underlined_headings() {
+        let document = parse("setext", "Title\n=====\nBody.\n\nPart\n----\nMore.\n");
+        assert_eq!(document.structure[0].title, "Title");
+        let SectionContent::Section(part) = &document.structure[0].content[1] else {
+            panic!("expected nested section");
+        };
+        assert_eq!(part.title, "Part");
+    }
+
+    #[test]
     fn tracks_pages_across_form_feeds() {
-        let path = temp_file("pages.txt", "1. One\nfirst\x0C2. Two\nsecond");
-        let document = match_parser(&path).parse(&path).unwrap();
-        remove(&path);
+        let document = parse("pages", "1. One\nfirst\x0C2. Two\nsecond");
         assert_eq!(document.structure[0].start_page, 1);
         assert_eq!(document.structure[0].end_page, 1);
         assert_eq!(document.structure[1].start_page, 2);

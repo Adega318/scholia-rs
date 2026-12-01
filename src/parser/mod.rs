@@ -17,37 +17,58 @@ pub mod markdown;
 pub mod pdf;
 pub mod plain;
 
-pub(crate) fn read_text(path: &Path) -> Result<String, ParserError> {
-    Ok(String::from_utf8(std::fs::read(path)?)?)
-}
-
-pub(crate) fn document_name(path: &Path) -> String {
-    path.file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("document")
-        .to_owned()
-}
-
+/// Parses the raw bytes of one document format into a [`Document`].
 pub trait Parser {
-    fn parse(&self, path: &Path) -> Result<Document, ParserError>;
+    fn parse(&self, name: String, data: &[u8]) -> Result<Document, ParserError>;
 }
 
-pub fn match_parser(path: &Path) -> Box<dyn Parser> {
-    match _find_format(path) {
-        DocumentFormat::Pdf => Box::new(PdfParser),
-        DocumentFormat::Markdown => Box::new(MarkdownParser),
-        DocumentFormat::Docx => Box::new(DocxParser),
-        DocumentFormat::Latex => Box::new(LatexParser),
-        DocumentFormat::Plain => Box::new(PlainParser),
+pub fn match_parser(format: DocumentFormat) -> &'static dyn Parser {
+    match format {
+        DocumentFormat::Pdf => &PdfParser,
+        DocumentFormat::Markdown => &MarkdownParser,
+        DocumentFormat::Docx => &DocxParser,
+        DocumentFormat::Latex => &LatexParser,
+        DocumentFormat::Plain => &PlainParser,
     }
 }
 
-fn _find_format(path: &Path) -> DocumentFormat {
-    match path.extension().and_then(|ext| ext.to_str()) {
+/// Guess the document format from the file extension, falling back to plain text.
+pub fn detect_format(path: &Path) -> DocumentFormat {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
         Some("pdf") => DocumentFormat::Pdf,
         Some("md" | "markdown") => DocumentFormat::Markdown,
         Some("docx") => DocumentFormat::Docx,
         Some("tex" | "latex") => DocumentFormat::Latex,
         _ => DocumentFormat::Plain,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_format_from_extension() {
+        assert!(matches!(
+            detect_format(Path::new("a/paper.PDF")),
+            DocumentFormat::Pdf
+        ));
+        assert!(matches!(
+            detect_format(Path::new("notes.markdown")),
+            DocumentFormat::Markdown
+        ));
+        assert!(matches!(
+            detect_format(Path::new("thesis.tex")),
+            DocumentFormat::Latex
+        ));
+        assert!(matches!(
+            detect_format(Path::new("README")),
+            DocumentFormat::Plain
+        ));
     }
 }

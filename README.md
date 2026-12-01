@@ -8,7 +8,7 @@
 - **Structure-aware parsing**: Detects headings/sections and nests them (`1 → 1.1 → 1.1.1`), building a tree with page ranges
 - **Typed elements**: `Text`, `Table`, `Image`, `Code`, `Equation`, each with metadata (page, index)
 - **Page tracking**: PDF bookmarks, `\newpage`/form feeds, DOCX page breaks, HTML page-break markers
-- **CLI**: `chunk` (split into chunks with metadata) and `inspect` (show structure without chunking)
+- **CLI**: `chunk` (split into chunks with metadata) and `inspect` (show structure without chunking); reads files or stdin, with `--from` to override format detection
 
 ## CLI
 
@@ -16,7 +16,7 @@
 scholia <COMMAND>
 
 Commands:
-  chunk  Split a document into chunks with metadata
+  chunk    Split a document into chunks with metadata
   inspect  Show the structure of a document without chunking it
 ```
 
@@ -28,7 +28,7 @@ scholia chunk <INPUT> [OPTIONS]
 Options:
   -o, --output <OUTPUT>              Output file (default: stdout)
       --from <KIND>                  Input format [default: auto]
-                                     [possible values: auto, md, latex, pdf, txt]
+                                     [possible values: auto, md, latex, pdf, docx, txt]
       --strategy <STRATEGY>          Chunking strategy [default: section]
                                      [possible values: section, tokens]
       --max-tokens <MAX_TOKENS>      Maximum tokens per chunk [default: 512]
@@ -44,22 +44,24 @@ scholia inspect <INPUT> [OPTIONS]
 
 Options:
       --from <KIND>                  Input format [default: auto]
-                                     [possible values: auto, md, latex, pdf, txt]
+                                     [possible values: auto, md, latex, pdf, docx, txt]
       --json                         Print the outline as JSON instead of a tree
 ```
 
-`INPUT` can be a file path or `-` for stdin.
+`INPUT` can be a file path or `-` for stdin. The format is detected from the file extension (stdin defaults to plain text) unless `--from` is given.
+
+> **Status:** only `INPUT` and `--from` are implemented so far. `chunk` currently prints the parsed document, and `--output`, `--strategy`, `--max-tokens`, `--overlap`, `--format` and `inspect --json` are accepted but ignored (see the roadmap).
 
 ## Architecture
 
 ```
 src/
-├── main.rs        # CLI entry point; dispatches chunk / inspect
+├── main.rs        # CLI entry point; reads the input and dispatches chunk / inspect
 ├── cli.rs         # clap argument definitions
 ├── models.rs      # Document, Section, Element, ElementContent data model
 └── parser/
-    ├── mod.rs     # Parser trait, format dispatch by file extension
-    ├── common.rs  # Shared block stream, SectionBuilder (nesting logic), flush helper
+    ├── mod.rs     # Parser trait (parses raw bytes), format detection and dispatch
+    ├── common.rs  # Shared block stream, SectionBuilder (nesting logic), table builder
     ├── error.rs   # ParserError
     ├── markdown.rs# pulldown-cmark based Markdown parser
     ├── latex.rs   # Regex-based LaTeX parser
@@ -77,7 +79,7 @@ src/
 - `ElementContent` — `Text`, `Table`, `Image`, `Code`, `Equation`
 - `DocumentFormat` — `Pdf`, `Markdown`, `Docx`, `Latex`, `Plain`
 
-Each format parser converts its input into the same `Block` stream (headings + elements), which `SectionBuilder` folds into the nested section tree.
+Each format parser converts the raw bytes of its input into the same `Block` stream (headings + elements), which `SectionBuilder` folds into the nested section tree.
 
 ## Roadmap
 
@@ -85,7 +87,8 @@ Each format parser converts its input into the same `Block` stream (headings + e
 - [x] Nested section model with page tracking
 - [x] Typed elements (text, table, image, code, equation)
 - [ ] Chunk config (section vs token strategy, max tokens, overlap)
-- [ ] JSON output
+- [ ] JSON output (`chunk --format`, `inspect --json`)
+- [ ] `--output` file support
 - [ ] Real chunking implementation (the `chunk` command currently just prints the parsed document)
 
 ## Development

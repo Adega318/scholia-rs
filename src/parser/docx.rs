@@ -1,17 +1,29 @@
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::Path;
 
 use flate2::read::DeflateDecoder;
 use quick_xml::XmlVersion;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::reader::Reader;
 
-use crate::models::{Document, DocumentFormat, ElementContent, Image, ImageSource, Table};
+use crate::models::{Document, DocumentFormat, ElementContent, Image, ImageSource};
 
-use super::common::ParsedBlocks;
+use super::Parser;
+use super::common::{ParsedBlocks, TableBuilder, read_text};
 use super::error::ParserError;
-use super::{Parser, document_name};
+
+/// Word's `w:outlineLvl` value for body text (levels 0-8 are headings).
+const BODY_TEXT_OUTLINE_LEVEL: usize = 9;
+
+fn format_error(message: impl std::fmt::Display) -> ParserError {
+    ParserError::format("docx", message)
+}
+
+/// Minimal reader for the stored/deflated ZIP entries a DOCX package holds.
+struct Archive<'a> {
+    data: &'a [u8],
+    entries: Vec<ZipEntry>,
+}
 
 struct ZipEntry {
     name: String,
@@ -20,105 +32,100 @@ struct ZipEntry {
     local_offset: usize,
 }
 
-fn format_error(message: impl std::fmt::Display) -> ParserError {
-    ParserError::format("docx", message)
-}
+impl<'a> Archive<'a> {
+    fn new(data: &'a [u8]) -> Result<Self, ParserError> {
+        let search_start = data.len().saturating_sub(65_557);
+        let end = (search_start..data.len())
+            .rev()
+            .find(|&offset| data[offset..].starts_with(b"PK\x05\x06"))
+            .ok_or_else(|| format_error("missing zip end-of-central-directory record"))?;
 
-fn slice(data: &[u8], offset: usize, length: usize) -> Result<&[u8], ParserError> {
-    data.get(offset..offset + length)
-        .ok_or_else(|| format_error("truncated docx archive"))
-}
+        let mut archive = Self {
+            data,
+            entries: Vec::new(),
+        };
+        let count = archive.u16_at(end + 10)? as usize;
+        let mut offset = archive.u32_at(end + 16)? as usize;
+        archive.entries.reserve(count);
 
-fn le_u16(data: &[u8], offset: usize) -> Result<u16, ParserError> {
-    Ok(u16::from_le_bytes(
-        slice(data, offset, 2)?.try_into().unwrap(),
-    ))
-}
+        for _ in 0..count {
+            if !data
+                .get(offset..)
+                .is_some_and(|rest| rest.starts_with(b"PK\x01\x02"))
+            {
+                return Err(format_error("invalid zip central directory"));
+            }
+            let name_length = archive.u16_at(offset + 28)? as usize;
+            let extra_length = archive.u16_at(offset + 30)? as usize;
+            let comment_length = archive.u16_at(offset + 32)? as usize;
+            let name_start = offset + 46;
+            let entry = ZipEntry {
+                name: String::from_utf8_lossy(archive.bytes(name_start, name_length)?).into_owned(),
+                method: archive.u16_at(offset + 10)?,
+                compressed_size: archive.u32_at(offset + 20)? as usize,
+                local_offset: archive.u32_at(offset + 42)? as usize,
+            };
+            archive.entries.push(entry);
+            offset = name_start + name_length + extra_length + comment_length;
+        }
+        Ok(archive)
+    }
 
-fn le_u32(data: &[u8], offset: usize) -> Result<u32, ParserError> {
-    Ok(u32::from_le_bytes(
-        slice(data, offset, 4)?.try_into().unwrap(),
-    ))
-}
+    fn bytes(&self, offset: usize, length: usize) -> Result<&'a [u8], ParserError> {
+        self.data
+            .get(offset..offset + length)
+            .ok_or_else(|| format_error("truncated docx archive"))
+    }
 
-fn zip_entries(data: &[u8]) -> Result<Vec<ZipEntry>, ParserError> {
-    let search_start = data.len().saturating_sub(65_557);
-    let end = (search_start..data.len())
-        .rev()
-        .find(|&offset| data[offset..].starts_with(b"PK\x05\x06"))
-        .ok_or_else(|| format_error("missing zip end-of-central-directory record"))?;
+    fn u16_at(&self, offset: usize) -> Result<u16, ParserError> {
+        let bytes = self.bytes(offset, 2)?;
+        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+    }
 
-    let count = le_u16(data, end + 10)? as usize;
-    let directory_offset = le_u32(data, end + 16)? as usize;
-    let mut entries = Vec::with_capacity(count);
-    let mut offset = directory_offset;
+    fn u32_at(&self, offset: usize) -> Result<u32, ParserError> {
+        let bytes = self.bytes(offset, 4)?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
 
-    for _ in 0..count {
-        if !data
-            .get(offset..)
-            .is_some_and(|rest| rest.starts_with(b"PK\x01\x02"))
+    fn read(&self, name: &str) -> Result<Vec<u8>, ParserError> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .ok_or_else(|| format_error(format!("missing archive entry {name}")))?;
+        let header = entry.local_offset;
+        if !self
+            .data
+            .get(header..)
+            .is_some_and(|rest| rest.starts_with(b"PK\x03\x04"))
         {
-            return Err(format_error("invalid zip central directory"));
+            return Err(format_error(format!("invalid local header for {name}")));
         }
-        let method = le_u16(data, offset + 10)?;
-        let compressed_size = le_u32(data, offset + 20)? as usize;
-        let name_length = le_u16(data, offset + 28)? as usize;
-        let extra_length = le_u16(data, offset + 30)? as usize;
-        let comment_length = le_u16(data, offset + 32)? as usize;
-        let local_offset = le_u32(data, offset + 42)? as usize;
-        let name_start = offset + 46;
-        let name = slice(data, name_start, name_length)?;
-        entries.push(ZipEntry {
-            name: String::from_utf8_lossy(name).into_owned(),
-            method,
-            compressed_size,
-            local_offset,
-        });
-        offset = name_start + name_length + extra_length + comment_length;
-    }
-    Ok(entries)
-}
+        let name_length = self.u16_at(header + 26)? as usize;
+        let extra_length = self.u16_at(header + 28)? as usize;
+        let start = header + 30 + name_length + extra_length;
+        let compressed = self.bytes(start, entry.compressed_size)?;
 
-fn read_entry(data: &[u8], entries: &[ZipEntry], name: &str) -> Result<Vec<u8>, ParserError> {
-    let entry = entries
-        .iter()
-        .find(|entry| entry.name == name)
-        .ok_or_else(|| format_error(format!("missing archive entry {name}")))?;
-    let header = entry.local_offset;
-    if !data
-        .get(header..)
-        .is_some_and(|rest| rest.starts_with(b"PK\x03\x04"))
-    {
-        return Err(format_error(format!("invalid local header for {name}")));
-    }
-    let name_length = le_u16(data, header + 26)? as usize;
-    let extra_length = le_u16(data, header + 28)? as usize;
-    let start = header + 30 + name_length + extra_length;
-    let compressed = slice(data, start, entry.compressed_size)?;
-
-    match entry.method {
-        0 => Ok(compressed.to_vec()),
-        8 => {
-            let mut contents = Vec::new();
-            DeflateDecoder::new(compressed).read_to_end(&mut contents)?;
-            Ok(contents)
+        match entry.method {
+            0 => Ok(compressed.to_vec()),
+            8 => {
+                let mut contents = Vec::new();
+                DeflateDecoder::new(compressed).read_to_end(&mut contents)?;
+                Ok(contents)
+            }
+            method => Err(format_error(format!(
+                "unsupported zip compression method {method}"
+            ))),
         }
-        method => Err(format_error(format!(
-            "unsupported zip compression method {method}"
-        ))),
     }
 }
 
 fn attribute(tag: &BytesStart, name: &str) -> Option<String> {
-    tag.try_get_attribute(name)
+    let attribute = tag.try_get_attribute(name).ok().flatten()?;
+    attribute
+        .normalized_value(XmlVersion::Implicit1_0)
         .ok()
-        .flatten()
-        .and_then(|attribute| {
-            attribute
-                .normalized_value(XmlVersion::Implicit1_0)
-                .ok()
-                .map(|value| value.into_owned())
-        })
+        .map(|value| value.into_owned())
 }
 
 fn heading_from_style(style: &str) -> Option<usize> {
@@ -136,37 +143,6 @@ fn heading_from_style(style: &str) -> Option<usize> {
         "title" => Some(1),
         "subtitle" => Some(2),
         _ => None,
-    }
-}
-
-#[derive(Default)]
-struct Paragraph {
-    text: String,
-    heading: Option<usize>,
-    image_description: Option<String>,
-    image_relationship: Option<String>,
-}
-
-#[derive(Default)]
-struct TableState {
-    headers: Vec<String>,
-    rows: Vec<Vec<String>>,
-    row: Vec<String>,
-    cell: String,
-}
-
-impl TableState {
-    fn end_row(&mut self) {
-        if self.row.iter().all(|cell| cell.trim().is_empty()) {
-            self.row.clear();
-            return;
-        }
-        let row = std::mem::take(&mut self.row);
-        if self.headers.is_empty() {
-            self.headers = row;
-        } else {
-            self.rows.push(row);
-        }
     }
 }
 
@@ -190,207 +166,200 @@ fn read_relationships(xml: &str) -> HashMap<String, String> {
     relationships
 }
 
-fn finish_paragraph(
-    paragraph: Paragraph,
-    page: usize,
-    out: &mut ParsedBlocks,
-    relationships: &HashMap<String, String>,
-    entries: &[ZipEntry],
-    data: &[u8],
-) {
-    let element_page = Some(u32::try_from(page).unwrap_or(u32::MAX));
-    if let Some(level) = paragraph.heading {
-        let title = paragraph.text.trim();
-        if !title.is_empty() {
-            out.push_heading(title, level, page);
-        }
-        return;
-    }
-
-    if let Some(relationship) = paragraph.image_relationship {
-        let target = relationships
-            .get(&relationship)
-            .cloned()
-            .unwrap_or_default();
-        let source = read_entry(data, entries, &format!("word/{target}"))
-            .map(ImageSource::Embedded)
-            .unwrap_or(ImageSource::External(target));
-        let description = paragraph
-            .image_description
-            .filter(|description| !description.is_empty());
-        out.push(
-            ElementContent::Image(Image {
-                description,
-                source,
-            }),
-            element_page,
-        );
-        return;
-    }
-
-    let text = paragraph.text.trim();
-    if !text.is_empty() {
-        out.push(ElementContent::Text(text.to_owned()), element_page);
-    }
+#[derive(Default)]
+struct Paragraph {
+    text: String,
+    heading: Option<usize>,
+    image_description: Option<String>,
+    image_relationship: Option<String>,
 }
 
-fn parse_document_xml(
-    xml: &str,
-    data: &[u8],
-    entries: &[ZipEntry],
-    relationships: &HashMap<String, String>,
-    out: &mut ParsedBlocks,
-) -> Result<(), ParserError> {
-    let mut reader = Reader::from_str(xml);
-    let mut page = 1usize;
-    let mut paragraph: Option<Paragraph> = None;
-    let mut table: Option<TableState> = None;
-    let mut in_text = false;
+/// Walks `word/document.xml` and turns paragraphs and tables into blocks.
+struct DocumentReader<'a> {
+    archive: &'a Archive<'a>,
+    relationships: HashMap<String, String>,
+    /// Word records both explicit page breaks and, after rendering, every
+    /// page boundary (`lastRenderedPageBreak`), which also follows explicit
+    /// breaks. Count only rendered breaks when the file has any.
+    use_rendered_breaks: bool,
+    out: ParsedBlocks,
+    page: usize,
+    paragraph: Option<Paragraph>,
+    table: Option<TableBuilder>,
+    in_text: bool,
+}
 
-    let handle_tag = |tag: &BytesStart,
-                      page: &mut usize,
-                      out: &mut ParsedBlocks,
-                      paragraph: &mut Option<Paragraph>,
-                      table: &mut Option<TableState>,
-                      in_text: &mut bool| {
+impl DocumentReader<'_> {
+    fn start_tag(&mut self, tag: &BytesStart) {
         match tag.name().local_name().as_ref() {
-            "p" if table.is_none() => *paragraph = Some(Paragraph::default()),
-            "tbl" => *table = Some(TableState::default()),
+            "p" if self.table.is_none() => self.paragraph = Some(Paragraph::default()),
+            "tbl" => self.table = Some(TableBuilder::with_header_row()),
             "tr" => {
-                if let Some(table) = table.as_mut() {
-                    table.row.clear();
+                if let Some(table) = self.table.as_mut() {
+                    table.start_row();
                 }
             }
             "tc" => {
-                if let Some(table) = table.as_mut() {
-                    table.cell.clear();
+                if let Some(table) = self.table.as_mut() {
+                    table.start_cell();
                 }
             }
-            "t" => *in_text = true,
+            "t" => self.in_text = true,
             "pStyle" => {
                 if let (Some(paragraph), Some(style)) =
-                    (paragraph.as_mut(), attribute(tag, "w:val"))
+                    (self.paragraph.as_mut(), attribute(tag, "w:val"))
                 {
                     paragraph.heading = heading_from_style(&style);
                 }
             }
             "outlineLvl" => {
                 if let (Some(paragraph), Some(level)) =
-                    (paragraph.as_mut(), attribute(tag, "w:val"))
+                    (self.paragraph.as_mut(), attribute(tag, "w:val"))
                 {
-                    paragraph.heading = level.parse::<usize>().ok().map(|level| level + 1);
+                    paragraph.heading = level
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&level| level < BODY_TEXT_OUTLINE_LEVEL)
+                        .map(|level| level + 1);
                 }
             }
             "br" => {
-                if attribute(tag, "w:type").as_deref() == Some("page") {
-                    *page += 1;
-                    out.note_page(*page);
+                if !self.use_rendered_breaks && attribute(tag, "w:type").as_deref() == Some("page")
+                {
+                    self.page += 1;
                 }
             }
-            "lastRenderedPageBreak" => {
-                *page += 1;
-                out.note_page(*page);
-            }
+            "lastRenderedPageBreak" => self.page += 1,
             "docPr" => {
-                if let Some(paragraph) = paragraph.as_mut() {
+                if let Some(paragraph) = self.paragraph.as_mut() {
                     paragraph.image_description =
                         attribute(tag, "descr").or_else(|| attribute(tag, "name"));
                 }
             }
             "blip" => {
-                if let Some(paragraph) = paragraph.as_mut() {
+                if let Some(paragraph) = self.paragraph.as_mut() {
                     paragraph.image_relationship =
                         attribute(tag, "r:embed").or_else(|| attribute(tag, "r:link"));
                 }
             }
             _ => {}
         }
-    };
+    }
 
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(tag)) => handle_tag(
-                &tag,
-                &mut page,
-                out,
-                &mut paragraph,
-                &mut table,
-                &mut in_text,
-            ),
-            Ok(Event::Empty(tag)) => handle_tag(
-                &tag,
-                &mut page,
-                out,
-                &mut paragraph,
-                &mut table,
-                &mut in_text,
-            ),
-            Ok(Event::Text(text)) if in_text => {
-                let decoded = text.xml10_content();
-                if let Some(table) = table.as_mut() {
-                    table.cell.push_str(&decoded);
-                } else if let Some(paragraph) = paragraph.as_mut() {
-                    paragraph.text.push_str(&decoded);
+    fn text(&mut self, text: &str) {
+        if !self.in_text {
+            return;
+        }
+        if let Some(table) = self.table.as_mut() {
+            table.push_text(text);
+        } else if let Some(paragraph) = self.paragraph.as_mut() {
+            paragraph.text.push_str(text);
+        }
+    }
+
+    fn end_tag(&mut self, name: &str) {
+        match name {
+            "t" => self.in_text = false,
+            "tc" => {
+                if let Some(table) = self.table.as_mut() {
+                    table.end_cell();
                 }
             }
-            Ok(Event::End(tag)) => match tag.name().local_name().as_ref() {
-                "t" => in_text = false,
-                "tc" => {
-                    if let Some(table) = table.as_mut() {
-                        table.row.push(std::mem::take(&mut table.cell));
-                    }
+            "tr" => {
+                if let Some(table) = self.table.as_mut() {
+                    table.end_row();
                 }
-                "tr" => {
-                    if let Some(table) = table.as_mut() {
-                        table.end_row();
-                    }
+            }
+            "tbl" => {
+                if let Some(table) = self.table.take() {
+                    self.out
+                        .push(ElementContent::Table(table.finish()), self.page);
                 }
-                "tbl" => {
-                    if let Some(table) = table.take() {
-                        out.push(
-                            ElementContent::Table(Table {
-                                headers: table.headers,
-                                rows: table.rows,
-                            }),
-                            Some(u32::try_from(page).unwrap_or(u32::MAX)),
-                        );
-                    }
-                }
-                "p" => {
-                    if let Some(finished) = paragraph.take() {
-                        finish_paragraph(finished, page, out, relationships, entries, data);
-                    }
-                }
-                _ => {}
-            },
-            Ok(Event::Eof) => break,
-            Err(error) => return Err(format_error(error)),
+            }
+            "p" => self.finish_paragraph(),
             _ => {}
         }
     }
 
-    if let Some(finished) = paragraph.take() {
-        finish_paragraph(finished, page, out, relationships, entries, data);
+    fn finish_paragraph(&mut self) {
+        let Some(paragraph) = self.paragraph.take() else {
+            return;
+        };
+        if let Some(level) = paragraph.heading {
+            self.out.push_heading(paragraph.text, level, self.page);
+        } else if let Some(relationship) = paragraph.image_relationship {
+            let target = self
+                .relationships
+                .get(&relationship)
+                .cloned()
+                .unwrap_or_default();
+            let source = self
+                .archive
+                .read(&format!("word/{target}"))
+                .map(ImageSource::Embedded)
+                .unwrap_or(ImageSource::External(target));
+            let description = paragraph
+                .image_description
+                .filter(|description| !description.is_empty());
+            self.out.push(
+                ElementContent::Image(Image {
+                    description,
+                    source,
+                }),
+                self.page,
+            );
+        } else {
+            let text = paragraph.text.trim();
+            if !text.is_empty() {
+                self.out
+                    .push(ElementContent::Text(text.to_owned()), self.page);
+            }
+        }
     }
-    Ok(())
+
+    fn read(mut self, xml: &str) -> Result<ParsedBlocks, ParserError> {
+        let mut reader = Reader::from_str(xml);
+        loop {
+            match reader.read_event().map_err(format_error)? {
+                Event::Start(tag) | Event::Empty(tag) => self.start_tag(&tag),
+                Event::Text(text) => self.text(&text.xml10_content()),
+                Event::End(tag) => self.end_tag(tag.name().local_name().as_ref()),
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        self.finish_paragraph();
+        Ok(self.out)
+    }
 }
 
 pub struct DocxParser;
 
 impl Parser for DocxParser {
-    fn parse(&self, path: &Path) -> Result<Document, ParserError> {
-        let data = std::fs::read(path)?;
-        let entries = zip_entries(&data)?;
-        let document_xml = String::from_utf8(read_entry(&data, &entries, "word/document.xml")?)?;
-        let relationships = read_entry(&data, &entries, "word/_rels/document.xml.rels")
+    fn parse(&self, name: String, data: &[u8]) -> Result<Document, ParserError> {
+        let archive = Archive::new(data)?;
+        let document_xml = archive.read("word/document.xml")?;
+        let document_xml = read_text(&document_xml)?;
+        let relationships = archive
+            .read("word/_rels/document.xml.rels")
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .map(|xml| read_relationships(&xml))
             .unwrap_or_default();
 
-        let mut blocks = ParsedBlocks::new();
-        parse_document_xml(&document_xml, &data, &entries, &relationships, &mut blocks)?;
-        Ok(blocks.into_document(document_name(path), DocumentFormat::Docx))
+        let reader = DocumentReader {
+            archive: &archive,
+            relationships,
+            use_rendered_breaks: document_xml.contains("lastRenderedPageBreak"),
+            out: ParsedBlocks::default(),
+            page: 1,
+            paragraph: None,
+            table: None,
+            in_text: false,
+        };
+        Ok(reader
+            .read(document_xml)?
+            .into_document(name, DocumentFormat::Docx))
     }
 }
 
@@ -398,7 +367,6 @@ impl Parser for DocxParser {
 mod tests {
     use super::*;
     use crate::models::SectionContent;
-    use crate::parser::common::test_support::remove;
 
     fn make_zip(files: &[(&str, &str)]) -> Vec<u8> {
         let mut archive = Vec::new();
@@ -407,11 +375,7 @@ mod tests {
             offsets.push((*name, archive.len() as u32, contents.len() as u32));
             archive.extend_from_slice(b"PK\x03\x04");
             archive.extend_from_slice(&20u16.to_le_bytes());
-            archive.extend_from_slice(&[0; 2]);
-            archive.extend_from_slice(&[0; 2]);
-            archive.extend_from_slice(&[0; 2]);
-            archive.extend_from_slice(&[0; 2]);
-            archive.extend_from_slice(&[0; 4]);
+            archive.extend_from_slice(&[0; 12]);
             archive.extend_from_slice(&(contents.len() as u32).to_le_bytes());
             archive.extend_from_slice(&(contents.len() as u32).to_le_bytes());
             archive.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -425,26 +389,17 @@ mod tests {
             archive.extend_from_slice(b"PK\x01\x02");
             archive.extend_from_slice(&20u16.to_le_bytes());
             archive.extend_from_slice(&20u16.to_le_bytes());
-            archive.extend_from_slice(&[0; 2]);
-            archive.extend_from_slice(&[0; 2]);
-            archive.extend_from_slice(&[0; 2]);
-            archive.extend_from_slice(&[0; 2]);
-            archive.extend_from_slice(&[0; 4]);
+            archive.extend_from_slice(&[0; 12]);
             archive.extend_from_slice(&size.to_le_bytes());
             archive.extend_from_slice(&size.to_le_bytes());
             archive.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            archive.extend_from_slice(&[0; 2]);
-            archive.extend_from_slice(&[0; 2]);
-            archive.extend_from_slice(&[0; 2]);
-            archive.extend_from_slice(&[0; 2]);
-            archive.extend_from_slice(&[0; 4]);
+            archive.extend_from_slice(&[0; 12]);
             archive.extend_from_slice(&offset.to_le_bytes());
             archive.extend_from_slice(name.as_bytes());
         }
         let central_size = archive.len() as u32 - central_offset;
         archive.extend_from_slice(b"PK\x05\x06");
-        archive.extend_from_slice(&[0; 2]);
-        archive.extend_from_slice(&[0; 2]);
+        archive.extend_from_slice(&[0; 4]);
         archive.extend_from_slice(&(offsets.len() as u16).to_le_bytes());
         archive.extend_from_slice(&(offsets.len() as u16).to_le_bytes());
         archive.extend_from_slice(&central_size.to_le_bytes());
@@ -453,25 +408,37 @@ mod tests {
         archive
     }
 
+    fn parse(body: &str) -> Document {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#
+        );
+        let archive = make_zip(&[("word/document.xml", &xml)]);
+        DocxParser.parse("test".into(), &archive).unwrap()
+    }
+
+    fn heading(level: usize, title: &str) -> String {
+        format!(
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading{level}"/></w:pPr><w:r><w:t>{title}</w:t></w:r></w:p>"#
+        )
+    }
+
+    fn text(text: &str) -> String {
+        format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>")
+    }
+
     #[test]
     fn builds_sections_from_heading_styles() {
-        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
-<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Introduction</w:t></w:r></w:p>
-<w:p><w:r><w:t>Some text.</w:t></w:r></w:p>
-<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Method</w:t></w:r></w:p>
-<w:p><w:r><w:t>More text.</w:t></w:r></w:p>
-<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Results</w:t></w:r></w:p>
-</w:body></w:document>"#;
-        let archive = make_zip(&[("word/document.xml", xml)]);
-        let path = std::env::temp_dir().join(format!(
-            "scholia-docx-{}.docx",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::write(&path, archive).unwrap();
-
-        let document = DocxParser.parse(&path).unwrap();
-        remove(&path);
+        let document = parse(
+            &[
+                heading(1, "Introduction"),
+                text("Some text."),
+                heading(2, "Method"),
+                text("More text."),
+                heading(1, "Results"),
+            ]
+            .concat(),
+        );
 
         assert_eq!(document.structure.len(), 2);
         assert_eq!(document.structure[0].title, "Introduction");
@@ -483,22 +450,66 @@ mod tests {
     }
 
     #[test]
-    fn tracks_page_breaks() {
-        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
-<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>One</w:t></w:r></w:p>
-<w:p><w:r><w:br w:type="page"/></w:r></w:p>
-<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Two</w:t></w:r></w:p>
-</w:body></w:document>"#;
-        let archive = make_zip(&[("word/document.xml", xml)]);
-        let path = std::env::temp_dir().join(format!(
-            "scholia-docx-{}.docx",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::write(&path, archive).unwrap();
+    fn extracts_tables_with_header_row() {
+        let document = parse(
+            "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Name</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Value</w:t></w:r></w:p></w:tc></w:tr>\
+             <w:tr><w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>1</w:t></w:r></w:p></w:tc></w:tr></w:tbl>",
+        );
+        let ElementContent::Table(table) = &document.elements.values().next().unwrap().content
+        else {
+            panic!("expected a table");
+        };
+        assert_eq!(table.headers, vec!["Name", "Value"]);
+        assert_eq!(table.rows, vec![vec!["a", "1"]]);
+    }
 
-        let document = DocxParser.parse(&path).unwrap();
-        remove(&path);
+    #[test]
+    fn tracks_page_breaks() {
+        let document = parse(
+            &[
+                heading(1, "One"),
+                r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#.to_owned(),
+                heading(1, "Two"),
+            ]
+            .concat(),
+        );
         assert_eq!(document.structure[0].end_page, 1);
         assert_eq!(document.structure[1].start_page, 2);
+    }
+
+    #[test]
+    fn does_not_double_count_rendered_page_breaks() {
+        let document = parse(
+            &[
+                heading(1, "One"),
+                r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#.to_owned(),
+                r#"<w:p><w:r><w:lastRenderedPageBreak/><w:t>Two body</w:t></w:r></w:p>"#.to_owned(),
+                heading(1, "Two"),
+            ]
+            .concat(),
+        );
+        assert_eq!(document.structure[0].end_page, 2);
+        assert_eq!(document.structure[1].start_page, 2);
+    }
+
+    #[test]
+    fn outline_level_nine_is_body_text() {
+        let document = parse(
+            &[
+                heading(1, "Intro"),
+                r#"<w:p><w:pPr><w:outlineLvl w:val="9"/></w:pPr><w:r><w:t>Body</w:t></w:r></w:p>"#
+                    .to_owned(),
+                r#"<w:p><w:pPr><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>Sub</w:t></w:r></w:p>"#
+                    .to_owned(),
+            ]
+            .concat(),
+        );
+        assert_eq!(document.structure.len(), 1);
+        let intro = &document.structure[0];
+        assert!(matches!(intro.content[0], SectionContent::Element(_)));
+        let SectionContent::Section(sub) = &intro.content[1] else {
+            panic!("expected nested section");
+        };
+        assert_eq!(sub.title, "Sub");
     }
 }

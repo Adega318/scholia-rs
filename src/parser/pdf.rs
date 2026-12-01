@@ -1,39 +1,39 @@
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
 
 use indexmap::IndexMap;
 use lopdf::{Document as PdfDocument, Object, ObjectId, Outline, decode_text_string};
 
-use crate::models::{Document, DocumentFormat, ElementContent};
+use crate::models::{Document, DocumentFormat};
 
-use super::common::ParsedBlocks;
+use super::Parser;
+use super::common::{ParsedBlocks, flush_paragraph};
 use super::error::ParserError;
-use super::plain::detect_heading;
-use super::{Parser, document_name};
+use super::plain;
 
 type OutlineEntry = (String, usize, usize); // title, level, page
 
 fn collect_outlines(
     outlines: Vec<Outline>,
     level: usize,
-    pages_by_id: &HashMap<ObjectId, u32>,
+    pages_by_id: &HashMap<ObjectId, usize>,
     entries: &mut Vec<OutlineEntry>,
 ) {
     for outline in outlines {
         match outline {
             Outline::Destination(destination) => {
-                let Ok(title_object) = destination.title() else {
-                    continue;
-                };
-                let Ok(title) = decode_text_string(title_object) else {
+                let Some(title) = destination
+                    .title()
+                    .ok()
+                    .and_then(|title| decode_text_string(title).ok())
+                else {
                     continue;
                 };
                 let page = match destination.page() {
                     Ok(Object::Reference(id)) => pages_by_id.get(id).copied().unwrap_or(1),
-                    Ok(Object::Integer(number)) => (*number).max(1) as u32,
+                    Ok(Object::Integer(number)) => usize::try_from(*number).unwrap_or(1).max(1),
                     _ => 1,
                 };
-                entries.push((title.trim().to_owned(), level, page as usize));
+                entries.push((title.trim().to_owned(), level, page));
             }
             Outline::SubOutlines(children) => {
                 collect_outlines(children, level + 1, pages_by_id, entries)
@@ -57,12 +57,11 @@ fn resolve_outline_pages(entries: &mut [OutlineEntry], texts: &[String]) {
         }
         if let Some(found) = texts
             .iter()
-            .enumerate()
             .skip(1)
-            .find(|(_, text)| text.contains(title.as_str()))
-            .map(|(index, _)| index + 1)
+            .position(|text| text.contains(title.as_str()))
         {
-            *page = found;
+            // `position` counts from the second page.
+            *page = found + 2;
         }
     }
 }
@@ -75,29 +74,29 @@ fn is_number_token(token: &str) -> bool {
             .all(|character| character.is_ascii_digit() || character == '.')
 }
 
+/// Whether the text starts with a chapter word (`Chapter 1`, `Capítulo 2`).
+fn starts_with_chapter_word(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    ["chapter ", "capítulo ", "capitulo "]
+        .iter()
+        .any(|word| lower.starts_with(word))
+}
+
+/// Start of the line containing byte offset `position`.
+fn line_start(text: &str, position: usize) -> usize {
+    text[..position].rfind('\n').map_or(0, |index| index + 1)
+}
+
 /// Drop a trailing line that only holds the heading index or page number
 /// extracted just before the next heading.
 fn trim_trailing_number_line(text: &str) -> &str {
     let trimmed = text.trim_end();
-    let line_start = trimmed.rfind('\n').map_or(0, |index| index + 1);
-    if is_number_token(trimmed[line_start..].trim()) {
-        &trimmed[..line_start]
+    let last_line = line_start(trimmed, trimmed.len());
+    if is_number_token(trimmed[last_line..].trim()) {
+        &trimmed[..last_line]
     } else {
         trimmed
     }
-}
-
-/// Whether a line starts like a numbered section or chapter title.
-fn looks_like_running_header(line: &str) -> bool {
-    let starts_with_number = line
-        .chars()
-        .next()
-        .is_some_and(|character| character.is_ascii_digit());
-    let lower = line.to_lowercase();
-    starts_with_number
-        || lower.starts_with("capítulo ")
-        || lower.starts_with("capitulo ")
-        || lower.starts_with("chapter ")
 }
 
 /// The first line of a page often repeats the current section as a running
@@ -113,7 +112,12 @@ fn strip_running_header<'a>(
         return text;
     };
     let first_line = first_line.trim();
-    if !looks_like_running_header(first_line) {
+    let looks_like_header = first_line
+        .chars()
+        .next()
+        .is_some_and(|character| character.is_ascii_digit())
+        || starts_with_chapter_word(first_line);
+    if !looks_like_header {
         return text;
     }
     let repeats_heading = headings
@@ -132,33 +136,17 @@ fn strip_running_header<'a>(
 /// Whether the text before `start` on its line looks like heading numbering
 /// (empty, `1.2`, `Capítulo 1`, ...) rather than running prose.
 fn is_heading_prefix(text: &str, start: usize) -> bool {
-    let line_start = text[..start].rfind('\n').map_or(0, |index| index + 1);
-    let prefix = text[line_start..start].trim();
-    if prefix.is_empty()
-        || prefix
-            .chars()
-            .all(|character| character.is_ascii_digit() || character == '.')
-    {
-        return true;
-    }
-    let prefix = prefix.to_lowercase();
-    prefix.starts_with("capítulo ")
-        || prefix.starts_with("capitulo ")
-        || prefix.starts_with("chapter ")
+    let prefix = text[line_start(text, start)..start].trim();
+    prefix.is_empty() || is_number_token(prefix) || starts_with_chapter_word(prefix)
 }
 
 /// Find the next occurrence of `title` that looks like a heading rather than a
 /// mention inside a paragraph.
 fn find_heading(text: &str, title: &str, from: usize) -> Option<usize> {
-    let mut search = from;
-    while let Some(offset) = text[search..].find(title) {
-        let start = search + offset;
-        if is_heading_prefix(text, start) {
-            return Some(start);
-        }
-        search = start + title.len().max(1);
-    }
-    None
+    text[from..]
+        .match_indices(title)
+        .map(|(offset, _)| from + offset)
+        .find(|&start| is_heading_prefix(text, start))
 }
 
 /// Emit a page's text split at the outline headings that belong to it, so text
@@ -176,55 +164,45 @@ fn add_page_text(
         if title.is_empty() {
             continue;
         }
-        match find_heading(text, title, cursor) {
-            Some(start) => {
-                // Text before the heading on its own line is heading numbering
-                // (`1.1`, `Capítulo 1`), not part of the previous section.
-                let line_start = text[..start].rfind('\n').map_or(0, |index| index + 1);
-                let body_end = line_start.max(cursor);
-                add_paragraphs(&text[cursor..body_end], page, out);
-                out.push_heading(title, *level, page);
-                cursor = start + title.len();
-            }
-            None => out.push_heading(title, *level, page),
+        if let Some(start) = find_heading(text, title, cursor) {
+            // Text before the heading on its own line is heading numbering
+            // (`1.1`, `Capítulo 1`), not part of the previous section.
+            let body_end = line_start(text, start).max(cursor);
+            add_paragraphs(&text[cursor..body_end], page, out);
+            cursor = start + title.len();
         }
+        out.push_heading(title, *level, page);
     }
     add_paragraphs(&text[cursor..], page, out);
 }
 
+/// Emit blank-line separated paragraphs, re-joining the lines that PDF text
+/// extraction wrapped.
 fn add_paragraphs(text: &str, page: usize, out: &mut ParsedBlocks) {
-    let text = trim_trailing_number_line(text);
     let mut paragraph = String::new();
-    let page_number = u32::try_from(page).unwrap_or(u32::MAX);
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            let content = paragraph.trim();
-            if !content.is_empty() {
-                out.push(ElementContent::Text(content.to_owned()), Some(page_number));
-            }
-            paragraph.clear();
+    for line in trim_trailing_number_line(text).lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            flush_paragraph(&mut paragraph, out, page);
         } else {
             if !paragraph.is_empty() {
                 paragraph.push(' ');
             }
-            paragraph.push_str(line.trim());
+            paragraph.push_str(line);
         }
     }
-    let content = paragraph.trim();
-    if !content.is_empty() {
-        out.push(ElementContent::Text(content.to_owned()), Some(page_number));
-    }
+    flush_paragraph(&mut paragraph, out, page);
 }
 
-fn parse_document(pdf: &PdfDocument, out: &mut ParsedBlocks) -> Result<(), ParserError> {
+fn parse_document(pdf: &PdfDocument, out: &mut ParsedBlocks) {
     let page_map = pdf.get_pages();
-    out.note_page(page_map.len());
-    let pages_by_id: HashMap<ObjectId, u32> =
-        page_map.iter().map(|(&number, &id)| (id, number)).collect();
-    let page_numbers: Vec<u32> = page_map.keys().copied().collect();
-    let texts: Vec<String> = page_numbers
+    let pages_by_id: HashMap<ObjectId, usize> = page_map
         .iter()
-        .map(|number| pdf.extract_text(&[*number]).unwrap_or_default())
+        .map(|(&number, &id)| (id, number as usize))
+        .collect();
+    let texts: Vec<String> = page_map
+        .keys()
+        .map(|&number| pdf.extract_text(&[number]).unwrap_or_default())
         .collect();
 
     let mut entries = Vec::new();
@@ -232,8 +210,16 @@ fn parse_document(pdf: &PdfDocument, out: &mut ParsedBlocks) -> Result<(), Parse
     if let Ok(Some(outlines)) = pdf.get_outlines(None, None, &mut named_destinations) {
         collect_outlines(outlines, 1, &pages_by_id, &mut entries);
     }
+
+    if entries.is_empty() {
+        // No PDF outline: use the index markers found in the page text.
+        for (index, text) in texts.iter().enumerate() {
+            plain::parse_page(text, index + 1, out);
+        }
+        return;
+    }
+
     resolve_outline_pages(&mut entries, &texts);
-    let has_outline = !entries.is_empty();
 
     let mut heading_pages: HashMap<String, usize> = HashMap::new();
     for (title, _, page) in &entries {
@@ -248,7 +234,7 @@ fn parse_document(pdf: &PdfDocument, out: &mut ParsedBlocks) -> Result<(), Parse
     let mut headings_by_page: BTreeMap<usize, Vec<(String, usize)>> = BTreeMap::new();
     for (title, level, page) in entries {
         headings_by_page
-            .entry(page.max(1))
+            .entry(page)
             .or_default()
             .push((title, level));
     }
@@ -256,85 +242,45 @@ fn parse_document(pdf: &PdfDocument, out: &mut ParsedBlocks) -> Result<(), Parse
     for (index, text) in texts.iter().enumerate() {
         let page = index + 1;
         let headings = headings_by_page.remove(&page).unwrap_or_default();
-
-        if !has_outline {
-            // No PDF outline: use the index markers found in the page text.
-            let mut paragraph = String::new();
-            for line in text.lines() {
-                if let Some((title, level)) = detect_heading(line) {
-                    let content = paragraph.trim();
-                    if !content.is_empty() {
-                        out.push(
-                            ElementContent::Text(content.to_owned()),
-                            Some(u32::try_from(page).unwrap_or(u32::MAX)),
-                        );
-                        paragraph.clear();
-                    }
-                    out.push_heading(title, level, page);
-                } else if line.trim().is_empty() {
-                    let content = paragraph.trim();
-                    if !content.is_empty() {
-                        out.push(
-                            ElementContent::Text(content.to_owned()),
-                            Some(u32::try_from(page).unwrap_or(u32::MAX)),
-                        );
-                        paragraph.clear();
-                    }
-                } else {
-                    if !paragraph.is_empty() {
-                        paragraph.push('\n');
-                    }
-                    paragraph.push_str(line);
-                }
-            }
-            let content = paragraph.trim();
-            if !content.is_empty() {
-                out.push(
-                    ElementContent::Text(content.to_owned()),
-                    Some(u32::try_from(page).unwrap_or(u32::MAX)),
-                );
-            }
-        } else {
-            add_page_text(text, page, &headings, &heading_pages, out);
-        }
+        add_page_text(text, page, &headings, &heading_pages, out);
     }
 
+    // Outline entries that point past the last extracted page.
     for (page, headings) in headings_by_page {
         for (title, level) in headings {
             out.push_heading(title, level, page);
         }
     }
-    Ok(())
 }
 
 pub struct PdfParser;
 
 impl Parser for PdfParser {
-    fn parse(&self, path: &Path) -> Result<Document, ParserError> {
-        let pdf = PdfDocument::load(path).map_err(|error| ParserError::format("pdf", error))?;
-        let mut blocks = ParsedBlocks::new();
-        parse_document(&pdf, &mut blocks)?;
-        Ok(blocks.into_document(document_name(path), DocumentFormat::Pdf))
+    fn parse(&self, name: String, data: &[u8]) -> Result<Document, ParserError> {
+        let pdf = PdfDocument::load_mem(data).map_err(|error| ParserError::format("pdf", error))?;
+        let mut blocks = ParsedBlocks::default();
+        parse_document(&pdf, &mut blocks);
+        Ok(blocks.into_document(name, DocumentFormat::Pdf))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::common::test_support::remove;
+    use crate::models::{ElementContent, Section, SectionContent};
     use lopdf::{Stream, dictionary};
 
     fn make_pdf(texts: &[&str]) -> (PdfDocument, Vec<ObjectId>) {
         let mut pdf = PdfDocument::new();
         pdf.version = "1.4".to_owned();
         let pages_id = pdf.new_object_id();
-        let font_id = pdf.add_object(lopdf::dictionary! {
+        let font_id = pdf.add_object(dictionary! {
             "Type" => "Font",
             "Subtype" => "Type1",
             "BaseFont" => "Courier",
         });
-        let resources_id = pdf.add_object(lopdf::dictionary! {
-            "Font" => lopdf::dictionary! { "F1" => font_id },
+        let resources_id = pdf.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
         });
 
         let mut kids = Vec::new();
@@ -348,9 +294,8 @@ mod tests {
                 content.push_str(&format!(" ({line}) Tj"));
             }
             content.push_str(" ET");
-            let content_id =
-                pdf.add_object(Stream::new(lopdf::dictionary! {}, content.into_bytes()));
-            let page_id = pdf.add_object(lopdf::dictionary! {
+            let content_id = pdf.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+            let page_id = pdf.add_object(dictionary! {
                 "Type" => "Page",
                 "Parent" => pages_id,
                 "Contents" => content_id,
@@ -362,7 +307,7 @@ mod tests {
 
         pdf.set_object(
             pages_id,
-            lopdf::dictionary! {
+            dictionary! {
                 "Type" => "Pages",
                 "Kids" => kids,
                 "Count" => texts.len() as i64,
@@ -370,7 +315,7 @@ mod tests {
                 "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
             },
         );
-        let catalog_id = pdf.add_object(lopdf::dictionary! {
+        let catalog_id = pdf.add_object(dictionary! {
             "Type" => "Catalog",
             "Pages" => pages_id,
         });
@@ -378,30 +323,74 @@ mod tests {
         (pdf, page_ids)
     }
 
-    fn save(pdf: &mut PdfDocument) -> std::path::PathBuf {
-        let path =
-            std::env::temp_dir().join(format!("scholia-pdf-{}.pdf", uuid::Uuid::new_v4().simple()));
-        pdf.save_to(&mut std::fs::File::create(&path).unwrap())
-            .unwrap();
-        path
+    type OutlineSpec<'a> = (&'a str, ObjectId, &'a [(&'a str, ObjectId)]);
+
+    /// Attach an outline built from `(title, page, children)` entries.
+    fn add_outline(pdf: &mut PdfDocument, entries: &[OutlineSpec]) {
+        let outlines_id = pdf.new_object_id();
+        let ids: Vec<ObjectId> = entries.iter().map(|_| pdf.new_object_id()).collect();
+        let fit = || Object::Name(b"Fit".to_vec());
+
+        for (index, (title, page, children)) in entries.iter().enumerate() {
+            let mut entry = dictionary! {
+                "Title" => Object::string_literal(*title),
+                "Dest" => vec![Object::Reference(*page), fit()],
+                "Parent" => Object::Reference(outlines_id),
+            };
+            if let Some(next) = ids.get(index + 1) {
+                entry.set("Next", Object::Reference(*next));
+            }
+            let child_ids: Vec<ObjectId> = children.iter().map(|_| pdf.new_object_id()).collect();
+            for ((child_title, child_page), &child_id) in children.iter().zip(&child_ids) {
+                pdf.set_object(
+                    child_id,
+                    dictionary! {
+                        "Title" => Object::string_literal(*child_title),
+                        "Dest" => vec![Object::Reference(*child_page), fit()],
+                        "Parent" => Object::Reference(ids[index]),
+                    },
+                );
+            }
+            if let (Some(first), Some(last)) = (child_ids.first(), child_ids.last()) {
+                entry.set("First", Object::Reference(*first));
+                entry.set("Last", Object::Reference(*last));
+            }
+            pdf.set_object(ids[index], entry);
+        }
+        pdf.set_object(
+            outlines_id,
+            dictionary! {
+                "Type" => "Outlines",
+                "First" => Object::Reference(ids[0]),
+                "Last" => Object::Reference(*ids.last().unwrap()),
+            },
+        );
+        pdf.catalog_mut()
+            .unwrap()
+            .set(b"Outlines", Object::Reference(outlines_id));
+    }
+
+    fn parse(pdf: &mut PdfDocument) -> Document {
+        let mut bytes = Vec::new();
+        pdf.save_to(&mut bytes).unwrap();
+        PdfParser.parse("test".into(), &bytes).unwrap()
+    }
+
+    fn titles(document: &Document) -> Vec<&str> {
+        document
+            .structure
+            .iter()
+            .map(|section| section.title.as_str())
+            .collect()
     }
 
     #[test]
     fn detects_index_markers_in_pdf_text() {
         let (mut pdf, _) = make_pdf(&["1. Introduction", "1.1 Method", "2. Results"]);
-        let path = save(&mut pdf);
+        let document = parse(&mut pdf);
 
-        let document = PdfParser.parse(&path).unwrap();
-        remove(&path);
-
-        let titles: Vec<&str> = document
-            .structure
-            .iter()
-            .map(|section| section.title.as_str())
-            .collect();
-        assert_eq!(titles, vec!["Introduction", "Results"]);
-        let crate::models::SectionContent::Section(method) = &document.structure[0].content[0]
-        else {
+        assert_eq!(titles(&document), vec!["Introduction", "Results"]);
+        let SectionContent::Section(method) = &document.structure[0].content[0] else {
             panic!("expected nested section");
         };
         assert_eq!(method.title, "Method");
@@ -411,64 +400,17 @@ mod tests {
     #[test]
     fn builds_sections_from_outline_entries() {
         let (mut pdf, pages) = make_pdf(&["Introduction text", "Results text"]);
-        let outlines_id = pdf.new_object_id();
-        let first_id = pdf.new_object_id();
-        let child_id = pdf.new_object_id();
-        let second_id = pdf.new_object_id();
-        let fit = Object::Name(b"Fit".to_vec());
+        add_outline(
+            &mut pdf,
+            &[
+                ("Introduction", pages[0], &[("Method", pages[0])]),
+                ("Results", pages[1], &[]),
+            ],
+        );
+        let document = parse(&mut pdf);
 
-        pdf.set_object(
-            first_id,
-            lopdf::dictionary! {
-                "Title" => Object::string_literal("Introduction"),
-                "Dest" => vec![Object::Reference(pages[0]), fit.clone()],
-                "Parent" => Object::Reference(outlines_id),
-                "Next" => Object::Reference(second_id),
-                "First" => Object::Reference(child_id),
-            },
-        );
-        pdf.set_object(
-            child_id,
-            lopdf::dictionary! {
-                "Title" => Object::string_literal("Method"),
-                "Dest" => vec![Object::Reference(pages[0]), fit.clone()],
-                "Parent" => Object::Reference(first_id),
-            },
-        );
-        pdf.set_object(
-            second_id,
-            lopdf::dictionary! {
-                "Title" => Object::string_literal("Results"),
-                "Dest" => vec![Object::Reference(pages[1]), fit],
-                "Parent" => Object::Reference(outlines_id),
-                "Prev" => Object::Reference(first_id),
-            },
-        );
-        pdf.set_object(
-            outlines_id,
-            lopdf::dictionary! {
-                "Type" => "Outlines",
-                "First" => Object::Reference(first_id),
-                "Last" => Object::Reference(second_id),
-                "Count" => 3,
-            },
-        );
-        pdf.catalog_mut()
-            .unwrap()
-            .set(b"Outlines", Object::Reference(outlines_id));
-
-        let path = save(&mut pdf);
-        let document = PdfParser.parse(&path).unwrap();
-        remove(&path);
-
-        let titles: Vec<&str> = document
-            .structure
-            .iter()
-            .map(|section| section.title.as_str())
-            .collect();
-        assert_eq!(titles, vec!["Introduction", "Results"]);
-        let crate::models::SectionContent::Section(method) = &document.structure[0].content[0]
-        else {
+        assert_eq!(titles(&document), vec!["Introduction", "Results"]);
+        let SectionContent::Section(method) = &document.structure[0].content[0] else {
             panic!("expected nested section from outline child");
         };
         assert_eq!(method.title, "Method");
@@ -479,70 +421,39 @@ mod tests {
     fn keeps_text_before_a_heading_in_the_previous_section() {
         let (mut pdf, pages) =
             make_pdf(&["Chapter 1 Introduction\nIntro text.\n1.1\nMotivation\nMotivation body."]);
-        let outlines_id = pdf.new_object_id();
-        let intro_id = pdf.new_object_id();
-        let motivation_id = pdf.new_object_id();
-        let fit = Object::Name(b"Fit".to_vec());
-
-        pdf.set_object(
-            intro_id,
-            lopdf::dictionary! {
-                "Title" => Object::string_literal("Introduction"),
-                "Dest" => vec![Object::Reference(pages[0]), fit.clone()],
-                "Parent" => Object::Reference(outlines_id),
-                "First" => Object::Reference(motivation_id),
-                "Last" => Object::Reference(motivation_id),
-            },
+        add_outline(
+            &mut pdf,
+            &[("Introduction", pages[0], &[("Motivation", pages[0])])],
         );
-        pdf.set_object(
-            motivation_id,
-            lopdf::dictionary! {
-                "Title" => Object::string_literal("Motivation"),
-                "Dest" => vec![Object::Reference(pages[0]), fit],
-                "Parent" => Object::Reference(intro_id),
-            },
-        );
-        pdf.set_object(
-            outlines_id,
-            lopdf::dictionary! {
-                "Type" => "Outlines",
-                "First" => Object::Reference(intro_id),
-                "Last" => Object::Reference(intro_id),
-                "Count" => 2,
-            },
-        );
-        pdf.catalog_mut()
-            .unwrap()
-            .set(b"Outlines", Object::Reference(outlines_id));
-
-        let path = save(&mut pdf);
-        let document = PdfParser.parse(&path).unwrap();
-        remove(&path);
+        let document = parse(&mut pdf);
 
         assert_eq!(document.structure[0].title, "Introduction");
-        let crate::models::SectionContent::Section(motivation) = &document.structure[0].content[1]
-        else {
+        let SectionContent::Section(motivation) = &document.structure[0].content[1] else {
             panic!("expected nested Motivation section");
         };
         assert_eq!(motivation.title, "Motivation");
 
-        let section_text = |section: &crate::models::Section| {
+        let section_text = |section: &Section| {
             section
                 .content
                 .iter()
                 .filter_map(|content| match content {
-                    crate::models::SectionContent::Element(id) => {
-                        match &document.elements[id].content {
-                            ElementContent::Text(text) => Some(text.as_str()),
-                            _ => None,
-                        }
-                    }
-                    crate::models::SectionContent::Section(_) => None,
+                    SectionContent::Element(id) => match &document.elements[id].content {
+                        ElementContent::Text(text) => Some(text.as_str()),
+                        _ => None,
+                    },
+                    SectionContent::Section(_) => None,
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
         };
         assert_eq!(section_text(&document.structure[0]), "Intro text.");
         assert_eq!(section_text(motivation), "Motivation body.");
+    }
+
+    #[test]
+    fn rejects_invalid_pdf_data() {
+        let error = PdfParser.parse("broken".into(), b"not a pdf").unwrap_err();
+        assert!(matches!(error, ParserError::Format { format: "pdf", .. }));
     }
 }

@@ -1,5 +1,8 @@
+use std::path::{Path, PathBuf};
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use std::path::PathBuf;
+
+use crate::models::DocumentFormat;
 
 #[derive(Parser)]
 #[command(version, about = "Structure-aware chunker for academic documents")]
@@ -14,6 +17,17 @@ pub(crate) enum Commands {
     Chunk(ChunkArgs),
     /// Show the structure of a document without chunking it
     Inspect(InspectArgs),
+}
+
+impl Commands {
+    /// The input path (`-` for stdin) and the format requested with `--from`.
+    pub(crate) fn input(&self) -> (&Path, Option<DocumentFormat>) {
+        let (input, from) = match self {
+            Commands::Chunk(args) => (&args.input, args.from),
+            Commands::Inspect(args) => (&args.input, args.from),
+        };
+        (input, from.format())
+    }
 }
 
 #[derive(Args)]
@@ -66,7 +80,22 @@ enum Kind {
     Md,
     Latex,
     Pdf,
+    Docx,
     Txt,
+}
+
+impl Kind {
+    /// The explicitly requested format, or `None` to detect it.
+    fn format(self) -> Option<DocumentFormat> {
+        match self {
+            Kind::Auto => None,
+            Kind::Md => Some(DocumentFormat::Markdown),
+            Kind::Latex => Some(DocumentFormat::Latex),
+            Kind::Pdf => Some(DocumentFormat::Pdf),
+            Kind::Docx => Some(DocumentFormat::Docx),
+            Kind::Txt => Some(DocumentFormat::Plain),
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]

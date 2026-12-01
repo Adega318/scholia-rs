@@ -19,7 +19,7 @@ pub struct Document {
     pub elements: HashMap<Id, Element>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocumentFormat {
     Pdf,
     Markdown,
@@ -192,7 +192,7 @@ pub enum ElementContent {
 
 #[derive(Debug)]
 pub struct ElementMetadata {
-    pub page: Option<u32>,
+    pub page: usize,
     pub index: usize,
 }
 
@@ -227,10 +227,7 @@ mod tests {
     fn element(content: ElementContent, index: usize) -> Element {
         Element {
             content,
-            metadata: ElementMetadata {
-                page: Some(1),
-                index,
-            },
+            metadata: ElementMetadata { page: 1, index },
         }
     }
 
